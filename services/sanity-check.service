@@ -1,0 +1,6 @@
+[Unit]
+Description=Gridbase Sanity Check
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sanity-check

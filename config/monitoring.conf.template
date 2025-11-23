@@ -1,0 +1,42 @@
+#!/bin/bash
+# ==========================================
+# GRIDBASE MONITORING CONFIGURATION
+# ==========================================
+
+# Discord webhook for alerts
+DISCORD_WEBHOOK="{{DISCORD_WEBHOOK}}"
+
+# Email recipients for alerts
+EMAIL_RECIPIENTS=("{{ALERT_EMAIL}}")
+
+# Public IP for external checks
+PUBLIC_IP="{{PUBLIC_IP}}"
+
+# Critical ports to monitor
+CRITICAL_PORTS=(8080 8081 8088 8089 8443 8554 9997 5432 5672 80 443 22 64738)
+
+# Critical services to monitor
+CRITICAL_SERVICES=("opentakserver" "eud_handler" "eud_handler_ssl" "mediamtx" "rabbitmq-server" "postgresql@15-main" "nginx" "cloudflared" "zerotier-one")
+
+# Port to service mapping
+declare -A PORT_SERVICE_MAP
+PORT_SERVICE_MAP[8080]="opentakserver nginx"
+PORT_SERVICE_MAP[8081]="opentakserver"
+PORT_SERVICE_MAP[8088]="eud_handler"
+PORT_SERVICE_MAP[8089]="eud_handler_ssl"
+PORT_SERVICE_MAP[8443]="nginx opentakserver"
+PORT_SERVICE_MAP[8554]="mediamtx"
+PORT_SERVICE_MAP[9997]="mediamtx"
+PORT_SERVICE_MAP[5432]="postgresql@15-main"
+PORT_SERVICE_MAP[5672]="rabbitmq-server"
+PORT_SERVICE_MAP[80]="nginx"
+PORT_SERVICE_MAP[443]="nginx"
+PORT_SERVICE_MAP[22]="ssh"
+PORT_SERVICE_MAP[64738]="mumble-server"
+
+# State file for tracking failures
+STATE_FILE="/var/lib/gridbase/monitor-state.json"
+
+# Log files
+SANITY_LOG="/var/log/sanity-check.log"
+ALERT_LOG="/var/log/alert-check.log"

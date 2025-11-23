@@ -1,0 +1,6 @@
+[Unit]
+Description=Gridbase Alert Check (failures only)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/alert-check

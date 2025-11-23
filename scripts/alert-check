@@ -1,0 +1,314 @@
+#!/bin/bash
+# ==========================================
+# GRIDBASE ALERT CHECK — IMPROVED
+# Runs every 10 minutes, alerts on failures only
+# Tracks state to prevent spam and detect recoveries
+# ==========================================
+
+# Load configuration
+if [[ -f /etc/gridbase/monitoring.conf ]]; then
+    source /etc/gridbase/monitoring.conf
+else
+    echo "ERROR: Config file /etc/gridbase/monitoring.conf not found"
+    exit 1
+fi
+
+REPORT="$(mktemp /tmp/alert-check-XXXXXX)"
+NOW="$(date '+%Y-%m-%d %H:%M:%S')"
+HOSTNAME="$(hostname)"
+
+# State tracking
+CURRENT_STATE="$(mktemp /tmp/current-state-XXXXXX)"
+PREVIOUS_STATE="$STATE_FILE"
+
+ALERT=0
+NEW_FAILURES=()
+RECOVERED=()
+
+# ==========================================
+# HELPER FUNCTIONS
+# ==========================================
+
+send_discord() {
+    local CONTENT="$1"
+    local EMBED="$2"
+
+    CONTENT_ESCAPED=$(printf '%s' "$CONTENT" \
+        | sed 's/\\/\\\\/g' \
+        | sed 's/"/\\"/g' \
+        | sed ':a;N;$!ba;s/\n/\\n/g')
+
+    EMBED_ESCAPED=$(printf '%s' "$EMBED" \
+        | sed 's/\\/\\\\/g' \
+        | sed 's/"/\\"/g' \
+        | sed ':a;N;$!ba;s/\n/\\n/g')
+
+    curl -4 -H "Content-Type: application/json" \
+         -X POST \
+         -d "{\"content\": \"$CONTENT_ESCAPED\", \"embeds\": [{\"description\": \"\`\`\`$EMBED_ESCAPED\`\`\`\"}]}" \
+         "$DISCORD_WEBHOOK" >> "$ALERT_LOG" 2>&1
+}
+
+track_failure() {
+    local KEY="$1"
+    local DESCRIPTION="$2"
+    echo "$KEY|FAIL|$DESCRIPTION" >> "$CURRENT_STATE"
+}
+
+track_success() {
+    local KEY="$1"
+    echo "$KEY|OK|" >> "$CURRENT_STATE"
+}
+
+was_failing() {
+    local KEY="$1"
+    [[ -f "$PREVIOUS_STATE" ]] && grep -q "^$KEY|FAIL|" "$PREVIOUS_STATE"
+}
+
+is_new_failure() {
+    local KEY="$1"
+    ! was_failing "$KEY"
+}
+
+# ==========================================
+# HEADER
+# ==========================================
+{
+  echo "========================================="
+  echo "   GRIDBASE ALERT CHECK (10-min)"
+  echo "========================================="
+  echo "Timestamp: $NOW"
+  echo "Host: $HOSTNAME"
+  echo "========================================="
+  echo
+} >> "$REPORT"
+
+# ==========================================
+# INTERNET CHECK
+# ==========================================
+if curl -4 -s --max-time 5 https://8.8.8.8 >/dev/null; then
+    echo "Internet: OK" >> "$REPORT"
+    track_success "internet"
+    if was_failing "internet"; then
+        RECOVERED+=("Internet connection")
+    fi
+else
+    echo "Internet: DOWN" >> "$REPORT"
+    track_failure "internet" "Internet connection down"
+    if is_new_failure "internet"; then
+        NEW_FAILURES+=("Internet connection DOWN")
+        ALERT=1
+    fi
+fi
+echo >> "$REPORT"
+
+# ==========================================
+# CLOUDFLARE TUNNEL CHECK
+# ==========================================
+if systemctl is-active --quiet cloudflared; then
+    echo "cloudflared: RUNNING" >> "$REPORT"
+    track_success "cloudflared"
+    if was_failing "cloudflared"; then
+        RECOVERED+=("Cloudflare tunnel")
+    fi
+else
+    echo "cloudflared: NOT RUNNING" >> "$REPORT"
+    track_failure "cloudflared" "Cloudflare tunnel down"
+    if is_new_failure "cloudflared"; then
+        NEW_FAILURES+=("Cloudflare tunnel NOT RUNNING")
+        ALERT=1
+    fi
+fi
+echo >> "$REPORT"
+
+# ==========================================
+# ZEROTIER CHECK
+# ==========================================
+if ! systemctl is-active --quiet zerotier-one 2>/dev/null; then
+    echo "ZeroTier: NOT RUNNING" >> "$REPORT"
+    track_failure "zerotier" "ZeroTier daemon not running"
+    if is_new_failure "zerotier"; then
+        NEW_FAILURES+=("ZeroTier daemon NOT RUNNING")
+        ALERT=1
+    fi
+else
+    ZT_IP=$(ip -4 addr 2>/dev/null | grep -m1 "172\.22\." | awk '{print $2}' | cut -d/ -f1)
+    if [[ -n "$ZT_IP" ]]; then
+        echo "ZeroTier: ONLINE ($ZT_IP)" >> "$REPORT"
+        track_success "zerotier"
+        if was_failing "zerotier"; then
+            RECOVERED+=("ZeroTier network")
+        fi
+    else
+        echo "ZeroTier: NO IP" >> "$REPORT"
+        track_failure "zerotier" "ZeroTier has no IP"
+        if is_new_failure "zerotier"; then
+            NEW_FAILURES+=("ZeroTier NO IP assigned")
+            ALERT=1
+        fi
+    fi
+fi
+echo >> "$REPORT"
+
+# ==========================================
+# CRITICAL SERVICES CHECK
+# ==========================================
+echo "[CRITICAL SERVICES]" >> "$REPORT"
+for SVC in "${CRITICAL_SERVICES[@]}"; do
+    if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+        echo "$SVC: RUNNING" >> "$REPORT"
+        track_success "service_$SVC"
+        if was_failing "service_$SVC"; then
+            RECOVERED+=("Service: $SVC")
+        fi
+    else
+        echo "$SVC: DOWN" >> "$REPORT"
+        track_failure "service_$SVC" "Service $SVC is down"
+        if is_new_failure "service_$SVC"; then
+            NEW_FAILURES+=("Service $SVC is DOWN")
+            ALERT=1
+        fi
+    fi
+done
+echo >> "$REPORT"
+
+# ==========================================
+# PORT CHECK
+# ==========================================
+echo "[PORTS]" >> "$REPORT"
+CLOSED_PORTS=()
+
+for P in "${CRITICAL_PORTS[@]}"; do
+    if ss -tulpn 2>/dev/null | grep -q ":$P "; then
+        echo "Port $P: OPEN" >> "$REPORT"
+        track_success "port_$P"
+        if was_failing "port_$P"; then
+            RECOVERED+=("Port $P")
+        fi
+    else
+        echo "Port $P: CLOSED" >> "$REPORT"
+        track_failure "port_$P" "Port $P is closed"
+        CLOSED_PORTS+=("$P")
+        if is_new_failure "port_$P"; then
+            NEW_FAILURES+=("Port $P is CLOSED")
+            ALERT=1
+        fi
+    fi
+done
+echo >> "$REPORT"
+
+# ==========================================
+# FAILED SYSTEMD UNITS
+# ==========================================
+echo "[FAILED SYSTEMD UNITS]" >> "$REPORT"
+FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null || true)
+if [[ -n "$FAILED_UNITS" ]]; then
+    echo "$FAILED_UNITS" >> "$REPORT"
+    track_failure "systemd_failed" "Failed systemd units exist"
+    if is_new_failure "systemd_failed"; then
+        NEW_FAILURES+=("Failed systemd units: $FAILED_UNITS")
+        ALERT=1
+    fi
+else
+    echo "None" >> "$REPORT"
+    track_success "systemd_failed"
+    if was_failing "systemd_failed"; then
+        RECOVERED+=("Systemd units")
+    fi
+fi
+echo >> "$REPORT"
+
+# ==========================================
+# DETAILED DIAGNOSTICS FOR FAILURES
+# ==========================================
+if [[ ${#NEW_FAILURES[@]} -gt 0 || ${#CLOSED_PORTS[@]} -gt 0 ]]; then
+    {
+      echo "========================================="
+      echo "DIAGNOSTIC LOGS"
+      echo "========================================="
+      echo
+    } >> "$REPORT"
+
+    # Get logs for closed ports
+    if [[ ${#CLOSED_PORTS[@]} -gt 0 ]]; then
+        for P in "${CLOSED_PORTS[@]}"; do
+            SERVICES="${PORT_SERVICE_MAP[$P]}"
+            if [[ -n "$SERVICES" ]]; then
+                for SVC in $SERVICES; do
+                    echo "---- Last 15 lines from $SVC (port $P) ----" >> "$REPORT"
+                    journalctl -u "$SVC" -n 15 --no-pager 2>&1 >> "$REPORT"
+                    echo >> "$REPORT"
+                done
+            fi
+        done
+    fi
+
+    # Get logs for failed services
+    if [[ -n "$FAILED_UNITS" ]]; then
+        while read -r UNIT _; do
+            [[ -z "$UNIT" ]] && continue
+            echo "---- Last 15 lines from $UNIT ----" >> "$REPORT"
+            journalctl -u "$UNIT" -n 15 --no-pager 2>&1 >> "$REPORT"
+            echo >> "$REPORT"
+        done <<< "$FAILED_UNITS"
+    fi
+fi
+
+# ==========================================
+# SAVE STATE & LOG
+# ==========================================
+mkdir -p "$(dirname "$STATE_FILE")"
+cat "$CURRENT_STATE" > "$STATE_FILE"
+cat "$REPORT" >> "$ALERT_LOG"
+
+# ==========================================
+# SEND ALERTS
+# ==========================================
+
+# Send recovery notifications
+if [[ ${#RECOVERED[@]} -gt 0 ]]; then
+    RECOVERY_MSG="✅ **RECOVERY** — $HOSTNAME
+**Time:** $NOW
+
+**Recovered:**"
+    for ITEM in "${RECOVERED[@]}"; do
+        RECOVERY_MSG+="
+• $ITEM"
+    done
+
+    send_discord "$RECOVERY_MSG" ""
+fi
+
+# Send failure alerts
+if [[ "$ALERT" -ne 0 ]]; then
+    SUBJECT="🚨 GRIDBASE ALERT — $HOSTNAME at $NOW"
+
+    # Email alert
+    if command -v msmtp >/dev/null 2>&1; then
+        for EMAIL in "${EMAIL_RECIPIENTS[@]}"; do
+            {
+              echo "Subject: $SUBJECT"
+              echo
+              cat "$REPORT"
+            } | msmtp "$EMAIL"
+        done
+    fi
+
+    # Discord alert
+    FAILURE_MSG="🚨 **GRIDBASE ALERT** — $HOSTNAME
+**Time:** $NOW
+**New Failures:** ${#NEW_FAILURES[@]}
+
+**Issues:**"
+    for FAILURE in "${NEW_FAILURES[@]}"; do
+        FAILURE_MSG+="
+• $FAILURE"
+    done
+
+    LOG_SNIPPET="$(tail -n 30 "$REPORT")"
+    send_discord "$FAILURE_MSG" "$LOG_SNIPPET"
+fi
+
+# Cleanup
+rm -f "$REPORT" "$CURRENT_STATE"
+exit 0

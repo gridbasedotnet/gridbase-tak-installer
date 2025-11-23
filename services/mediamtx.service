@@ -1,0 +1,12 @@
+[Unit]
+Description=MediaMTX Server
+After=network.target
+
+[Service]
+User=tak
+ExecStart=/home/tak/ots/mediamtx/mediamtx /home/tak/ots/mediamtx/mediamtx.yml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

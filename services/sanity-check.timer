@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Gridbase Sanity Check every 480 minutes
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=480m
+Unit=sanity-check.service
+
+[Install]
+WantedBy=timers.target

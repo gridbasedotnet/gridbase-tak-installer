@@ -1,0 +1,52 @@
+# Logs
+*.log
+logs/
+*.log.*
+
+# Temporary files
+*.tmp
+*.temp
+/tmp/
+.DS_Store
+Thumbs.db
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.settings/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+
+# Credentials and secrets
+*credentials*
+*.key
+*.pem
+*.p12
+*.env
+.env.*
+
+# Test files
+test/
+tests/
+*.test
+
+# Build artifacts
+dist/
+build/
+*.tar.gz
+*.zip
+
+# Local configuration overrides
+config.yml
+monitoring.conf
+!config/*.template

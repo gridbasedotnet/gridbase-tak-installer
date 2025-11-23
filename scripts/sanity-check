@@ -1,0 +1,288 @@
+#!/bin/bash
+# ==========================================
+# GRIDBASE / TAK SANITY CHECK — IMPROVED
+# Comprehensive 8-hour health report
+# ==========================================
+
+# Load configuration
+if [[ -f /etc/gridbase/monitoring.conf ]]; then
+    source /etc/gridbase/monitoring.conf
+else
+    echo "ERROR: Config file /etc/gridbase/monitoring.conf not found"
+    exit 1
+fi
+
+# Colors for terminal output
+RED="\e[31m"
+GREEN="\e[32m"
+YELLOW="\e[33m"
+CYAN="\e[36m"
+RESET="\e[0m"
+
+REPORT="$(mktemp /tmp/sanity-check-XXXXXX)"
+NOW="$(date '+%Y-%m-%d %H:%M:%S')"
+HOSTNAME="$(hostname)"
+ALERT=0
+ISSUES=()
+
+# ==========================================
+# HELPER FUNCTIONS
+# ==========================================
+
+send_discord() {
+    local CONTENT="$1"
+    local EMBED="$2"
+    CONTENT_ESCAPED=$(echo "$CONTENT" | sed ':a;N;$!ba;s/\n/\\n/g' | sed 's/"/\\"/g')
+    EMBED_ESCAPED=$(echo "$EMBED" | sed ':a;N;$!ba;s/\n/\\n/g' | sed 's/"/\\"/g')
+
+    curl -4 -s -H "Content-Type: application/json" \
+        -X POST -d "{\"content\": \"$CONTENT_ESCAPED\", \"embeds\": [{\"description\": \"$EMBED_ESCAPED\"}]}" \
+        "$DISCORD_WEBHOOK" >> "$SANITY_LOG" 2>&1
+}
+
+log_status() {
+    local CHECK="$1"
+    local STATUS="$2"
+    local DETAILS="$3"
+
+    if [[ "$STATUS" == "OK" || "$STATUS" == "OPEN" ]]; then
+        echo -e "${CHECK}: ${GREEN}${STATUS}${RESET} ${DETAILS}"
+        echo "${CHECK}: ${STATUS} ${DETAILS}" >> "$REPORT"
+    elif [[ "$STATUS" == "WARNING" ]]; then
+        echo -e "${CHECK}: ${YELLOW}${STATUS}${RESET} ${DETAILS}"
+        echo "${CHECK}: ${STATUS} ${DETAILS}" >> "$REPORT"
+    else
+        echo -e "${CHECK}: ${RED}${STATUS}${RESET} ${DETAILS}"
+        echo "${CHECK}: ${STATUS} ${DETAILS}" >> "$REPORT"
+        ALERT=1
+        ISSUES+=("${CHECK}: ${STATUS} ${DETAILS}")
+    fi
+}
+
+# ==========================================
+# HEADER
+# ==========================================
+echo -e "${CYAN}=========================================${RESET}"
+echo -e "${CYAN}   GRIDBASE SANITY CHECK (8-hour)${RESET}"
+echo -e "${CYAN}=========================================${RESET}"
+echo -e "${CYAN}Timestamp:${RESET} $NOW"
+echo -e "${CYAN}Hostname:${RESET}  $HOSTNAME"
+echo -e "${CYAN}=========================================${RESET}"
+echo
+
+{
+  echo "========================================="
+  echo "   GRIDBASE SANITY CHECK"
+  echo "========================================="
+  echo "Timestamp: $NOW"
+  echo "Host: $HOSTNAME"
+  echo "========================================="
+  echo
+} >> "$REPORT"
+
+# ==========================================
+# INTERNET CHECK
+# ==========================================
+echo -e "${CYAN}[INTERNET CONNECTIVITY]${RESET}"
+if curl -4 -s --max-time 5 https://8.8.8.8 >/dev/null; then
+    log_status "Internet" "OK" ""
+else
+    log_status "Internet" "DOWN" ""
+fi
+echo >> "$REPORT"; echo
+
+# ==========================================
+# CLOUDFLARE TUNNEL CHECK
+# ==========================================
+echo -e "${CYAN}[CLOUDFLARE TUNNEL]${RESET}"
+if systemctl is-active --quiet cloudflared; then
+    log_status "cloudflared service" "OK" "(running)"
+else
+    log_status "cloudflared service" "DOWN" "(not running)"
+fi
+echo >> "$REPORT"; echo
+
+# ==========================================
+# ZEROTIER CHECK
+# ==========================================
+echo -e "${CYAN}[ZEROTIER NETWORK]${RESET}"
+if ! systemctl is-active --quiet zerotier-one 2>/dev/null; then
+    log_status "ZeroTier daemon" "DOWN" ""
+else
+    log_status "ZeroTier daemon" "OK" "(running)"
+
+    ZT_IP=""
+    for i in {1..5}; do
+        ZT_IP=$(ip -4 addr 2>/dev/null | grep -m1 "172\.22\." | awk '{print $2}' | cut -d/ -f1)
+        [[ -n "$ZT_IP" ]] && break
+        sleep 1
+    done
+
+    if [[ -n "$ZT_IP" ]]; then
+        log_status "ZeroTier network" "OK" "($ZT_IP)"
+    else
+        log_status "ZeroTier network" "NO IP" "(daemon running but no IP assigned)"
+    fi
+fi
+echo >> "$REPORT"; echo
+
+# ==========================================
+# CRITICAL SERVICES CHECK
+# ==========================================
+echo -e "${CYAN}[CRITICAL SERVICES]${RESET}"
+for SVC in "${CRITICAL_SERVICES[@]}"; do
+    if systemctl is-active --quiet "$SVC" 2>/dev/null; then
+        log_status "$SVC" "OK" ""
+    else
+        log_status "$SVC" "DOWN" ""
+    fi
+done
+echo >> "$REPORT"; echo
+
+# ==========================================
+# PORT CHECK
+# ==========================================
+echo -e "${CYAN}[PORT AVAILABILITY]${RESET}"
+CLOSED_PORTS=()
+
+for P in "${CRITICAL_PORTS[@]}"; do
+    if ss -tulpn 2>/dev/null | grep -q ":$P "; then
+        log_status "Port $P" "OPEN" ""
+    else
+        log_status "Port $P" "CLOSED" ""
+        CLOSED_PORTS+=("$P")
+    fi
+done
+echo >> "$REPORT"; echo
+
+# ==========================================
+# FAILED SYSTEMD UNITS
+# ==========================================
+echo -e "${CYAN}[FAILED SYSTEMD UNITS]${RESET}"
+FAILED_UNITS=$(systemctl --failed --no-legend --plain 2>/dev/null || true)
+if [[ -n "$FAILED_UNITS" ]]; then
+    echo -e "${RED}$FAILED_UNITS${RESET}"
+    echo "[FAILED UNITS]" >> "$REPORT"
+    echo "$FAILED_UNITS" >> "$REPORT"
+    ALERT=1
+    ISSUES+=("Failed systemd units detected")
+else
+    echo -e "${GREEN}No failed units${RESET}"
+    echo "No failed units" >> "$REPORT"
+fi
+echo >> "$REPORT"; echo
+
+# ==========================================
+# DISK SPACE CHECK
+# ==========================================
+echo -e "${CYAN}[DISK SPACE]${RESET}"
+DISK_USAGE=$(df -h / | tail -1 | awk '{print $5}' | sed 's/%//')
+DISK_AVAIL=$(df -h / | tail -1 | awk '{print $4}')
+
+if [[ $DISK_USAGE -lt 80 ]]; then
+    log_status "Root filesystem" "OK" "(${DISK_USAGE}% used, ${DISK_AVAIL} available)"
+elif [[ $DISK_USAGE -lt 90 ]]; then
+    log_status "Root filesystem" "WARNING" "(${DISK_USAGE}% used, ${DISK_AVAIL} available)"
+else
+    log_status "Root filesystem" "CRITICAL" "(${DISK_USAGE}% used, ${DISK_AVAIL} available)"
+fi
+echo >> "$REPORT"; echo
+
+# ==========================================
+# MEMORY CHECK
+# ==========================================
+echo -e "${CYAN}[MEMORY USAGE]${RESET}"
+MEM_TOTAL=$(free -m | awk 'NR==2{print $2}')
+MEM_USED=$(free -m | awk 'NR==2{print $3}')
+MEM_PERCENT=$((MEM_USED * 100 / MEM_TOTAL))
+
+if [[ $MEM_PERCENT -lt 85 ]]; then
+    log_status "Memory" "OK" "(${MEM_PERCENT}% used: ${MEM_USED}MB/${MEM_TOTAL}MB)"
+else
+    log_status "Memory" "WARNING" "(${MEM_PERCENT}% used: ${MEM_USED}MB/${MEM_TOTAL}MB)"
+fi
+echo >> "$REPORT"; echo
+
+# ==========================================
+# SUMMARY
+# ==========================================
+echo "=========================================" >> "$REPORT"
+echo "SUMMARY" >> "$REPORT"
+echo "=========================================" >> "$REPORT"
+if [[ "$ALERT" -eq 0 ]]; then
+    echo -e "${GREEN}✓ ALL CHECKS PASSED${RESET}"
+    echo "✓ ALL CHECKS PASSED" >> "$REPORT"
+else
+    echo -e "${RED}✗ ${#ISSUES[@]} ISSUE(S) DETECTED${RESET}"
+    echo "✗ ${#ISSUES[@]} ISSUE(S) DETECTED" >> "$REPORT"
+    for ISSUE in "${ISSUES[@]}"; do
+        echo "  - $ISSUE" >> "$REPORT"
+    done
+fi
+echo "=========================================" >> "$REPORT"
+echo
+
+# ==========================================
+# SAVE LOG
+# ==========================================
+cat "$REPORT" >> "$SANITY_LOG"
+echo "Report appended to: $SANITY_LOG"
+echo
+
+# ==========================================
+# SEND ALERTS
+# ==========================================
+if [[ "$ALERT" -ne 0 ]]; then
+    echo -e "${YELLOW}Sending failure alerts...${RESET}"
+
+    # Email alert (failures only)
+    if command -v msmtp >/dev/null 2>&1; then
+        for EMAIL in "${EMAIL_RECIPIENTS[@]}"; do
+            {
+              echo "Subject: GRIDBASE SANITY CHECK — ${#ISSUES[@]} Issue(s) on $HOSTNAME"
+              echo
+              cat "$REPORT"
+            } | msmtp "$EMAIL"
+        done
+        echo "Email sent to: ${EMAIL_RECIPIENTS[*]}"
+    fi
+
+    # Discord alert (failure)
+    DISCORD_SUMMARY="🔍 **GRIDBASE SANITY CHECK**
+**Host:** $HOSTNAME
+**Time:** $NOW
+**Status:** ❌ ${#ISSUES[@]} issue(s) detected
+
+**Issues:**"
+    for ISSUE in "${ISSUES[@]}"; do
+        DISCORD_SUMMARY+="
+• $ISSUE"
+    done
+
+    LOG_SNIPPET="$(tail -n 40 "$REPORT")"
+    send_discord "$DISCORD_SUMMARY" "$LOG_SNIPPET"
+    echo "Discord alert sent (failure)"
+else
+    echo -e "${GREEN}All checks passed - sending success notification${RESET}"
+
+    # Discord webhook (success)
+    DISCORD_SUMMARY="✅ **GRIDBASE SANITY CHECK**
+**Host:** $HOSTNAME
+**Time:** $NOW
+**Status:** All systems operational
+
+• Internet: Online
+• Cloudflare Tunnel: Running
+• ZeroTier: Connected
+• All critical services: Running
+• All monitored ports: Open
+• Disk space: OK
+• Memory: OK"
+
+    LOG_SNIPPET="$(tail -n 25 "$REPORT")"
+    send_discord "$DISCORD_SUMMARY" "$LOG_SNIPPET"
+    echo "Discord webhook sent (success)"
+fi
+
+rm -f "$REPORT"
+exit 0

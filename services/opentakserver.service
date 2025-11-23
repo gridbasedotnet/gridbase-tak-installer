@@ -1,0 +1,16 @@
+[Unit]
+Description=OpenTAKServer
+Wants=network.target rabbitmq-server.service
+After=network.target rabbitmq-server.service
+
+[Service]
+User=tak
+WorkingDirectory=/home/tak/ots
+ExecStart=/home/tak/.opentakserver_venv/bin/opentakserver --config /home/tak/ots/config.yml
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/home/tak/ots/logs/opentakserver.log
+StandardError=append:/home/tak/ots/logs/opentakserver.log
+
+[Install]
+WantedBy=multi-user.target
